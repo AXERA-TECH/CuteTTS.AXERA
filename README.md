@@ -158,6 +158,7 @@ bash cpp/build_ax650.sh
 - AX650，**所有子图 NPU1**，host 单线程串行；
 - C++ `--stream --split --first-chunk 4 --chunk 16`；
 - 参考音色缓存命中；
+- 纯 teacher 包中的 `vae_dec_l128/l256` 仅用于非流式长句；本次流式 chunk16 实际加载的 7 个子图均为 NPU1。Lite 包只包含这 7 个子图。
 - 中文/英文各同一段 3 句文本；音频时长不同，RTF = total / 音频时长。
 
 | 模型 | 语言 | 音频 | total | RTF | TTFA | DiT | LM decode | teacher-student SIM |
