@@ -1,5 +1,23 @@
 # CuteTTS.AXERA
 
+## CuteTTS-Lite 分支（NPU1 单核串行）
+
+> **新分支：[HuggingFace `cutetts-lite`](https://huggingface.co/AXERA-TECH/CuteTTS.AXERA/tree/cutetts-lite) · [GitHub `cutetts-lite`](https://github.com/AXERA-TECH/CuteTTS.AXERA/tree/cutetts-lite)**
+>
+> CuteTTS-Lite = **3L AudioDiT head + 1024 VAE decoder**，所有 axmodel **NPU1**、host 串行、C++ 流式 `first_chunk=4 / chunk=16`。
+> 与纯 **CuteTTS-distill** 在同一参考音色、同一 C++ 流式配置下对比：
+
+| 模型 | 语言 | 音频 | total | RTF | TTFA | DiT | LM decode | teacher-student SIM |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| CuteTTS-distill | 中文 | 7.52 s | 7.40 s | 0.984 | 1.37 s | 724 ms | 855 ms | – |
+| **CuteTTS-Lite** | 中文 | 7.20 s | **5.03 s** | **0.699** | **1.14 s** | 361 ms | 816 ms | **0.9842** |
+| CuteTTS-distill | 英文 | 8.32 s | 7.31 s | 0.879 | 1.30 s | 800 ms | 946 ms | – |
+| **CuteTTS-Lite** | 英文 | 8.64 s | **5.52 s** | **0.639** | **0.93 s** | 432 ms | 976 ms | **0.9871** |
+
+> **结论**：NPU1 单核串行下，Lite 的 **RTF 降低约 27–29%**，**TTFA 降低 0.23–0.37 s**，teacher-student SIM **0.984–0.987**。
+> `dit_step` 75 MB → **38 MB**，`vae_dec_l80` 61 MB → **27 MB**。
+> 下方原 README 的 RTF 0.47–0.63 是原多核/官方口径；本节为新增的 **NPU1 单核串行**实测，两者不可直接混用。
+
 **0.2B · 实时流式 · 支持中英 · zero-shot 音色克隆 · 24 kHz**
 
 ![RTF](https://img.shields.io/badge/RTF-0.47--0.63-brightgreen) ![TTFA](https://img.shields.io/badge/TTFA-0.48%20s-blue) ![TTFT](https://img.shields.io/badge/TTFT-0.17%20s-lightgrey) ![语言](https://img.shields.io/badge/%E8%AF%AD%E8%A8%80-%E4%B8%AD%E6%96%87%20%2F%20%E8%8B%B1%E6%96%87-blueviolet) ![SampleRate](https://img.shields.io/badge/audio-24%20kHz-blue)
@@ -130,6 +148,38 @@ TOOLCHAIN_ROOT=/path/to/gcc-arm-9.2-2019.12-x86_64-aarch64-none-linux-gnu \
 BSP_MSP_DIR=/path/to/ax650n_bsp_sdk/msp/out \
 bash cpp/build_ax650.sh
 ```
+
+<a id="npu1-serial"></a>
+
+## NPU1 单核串行实测（CuteTTS-Lite vs CuteTTS-distill）
+
+测试条件：
+
+- AX650，**所有子图 NPU1**，host 单线程串行；
+- C++ `--stream --split --first-chunk 4 --chunk 16`；
+- 参考音色缓存命中；
+- 中文/英文各同一段 3 句文本；音频时长不同，RTF = total / 音频时长。
+
+| 模型 | 语言 | 音频 | total | RTF | TTFA | DiT | LM decode | teacher-student SIM |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| CuteTTS-distill | 中文 | 7.52 s | 7.40 s | 0.984 | 1.37 s | 724 ms | 855 ms | – |
+| 3L + teacher VAE | 中文 | 7.20 s | 6.57 s | 0.912 | 1.41 s | 361 ms | 818 ms | – |
+| **CuteTTS-Lite（3L + 1024 VAE）** | 中文 | 7.20 s | **5.03 s** | **0.699** | **1.14 s** | 361 ms | 816 ms | **0.9842** |
+| CuteTTS-distill | 英文 | 8.32 s | 7.31 s | 0.879 | 1.30 s | 800 ms | 946 ms | – |
+| 3L + teacher VAE | 英文 | 8.64 s | 6.95 s | 0.804 | 1.31 s | 436 ms | 977 ms | – |
+| **CuteTTS-Lite（3L + 1024 VAE）** | 英文 | 8.64 s | **5.52 s** | **0.639** | **0.93 s** | 432 ms | 976 ms | **0.9871** |
+
+收益拆解：
+
+- **3L head**：DiT 从 724/800 ms 降到 361/436 ms；
+- **1024 VAE decoder**：在 3L head 基础上，total 6.57/6.95 s → 5.03/5.52 s；
+- LM / LocEnc / speaker / VAE encoder 与 teacher 相同；
+- VAE decoder 波形 SI-SNR 约 **11.2 dB**（50 条验证集）；端到端 SIM_ref 相对 teacher 仅下降约 **0.009**。
+
+Lite 分支：
+
+- HuggingFace：https://huggingface.co/AXERA-TECH/CuteTTS.AXERA/tree/cutetts-lite
+- GitHub：https://github.com/AXERA-TECH/CuteTTS.AXERA/tree/cutetts-lite
 
 <a id="refs"></a>
 
