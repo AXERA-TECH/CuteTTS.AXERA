@@ -4,6 +4,7 @@
 //             vae_dec_l64/l128/l256
 // Host side: wav/mel/resample, sentencepiece (pre-converted table), embedding
 // lookup, mask/rope/KV cache, 4-step Euler loop.
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -118,6 +119,7 @@ int main(int argc, char** argv) {
     int seed = 42;
     bool debug_ids = false;
     bool stream = false;
+    bool stream_first = false;
     bool stateful_mode = false;
     std::string ref_cache_dir = "cache/ref";
     int first_chunk = 4;
@@ -137,6 +139,7 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(a, "--seed")) seed = std::atoi(next().c_str());
         else if (!std::strcmp(a, "--debug-ids")) debug_ids = true;
         else if (!std::strcmp(a, "--stream")) stream = true;
+        else if (!std::strcmp(a, "--stream-first")) stream_first = true;
         else if (!std::strcmp(a, "--stateful")) stateful_mode = true;
         else if (!std::strcmp(a, "--ref-cache")) ref_cache_dir = next();
         else if (!std::strcmp(a, "--first-chunk")) first_chunk = std::atoi(next().c_str());
@@ -169,10 +172,28 @@ int main(int argc, char** argv) {
     // optional stateful streaming decoder
     cutetts::AxModel dec_stream;
     bool has_stream_dec = stateful_mode && dec_stream.load(mpath("vae_dec_stream"));
-    // exact sliding-window decoder (prefer the dedicated 80-latent graph)
+    // Exact sliding-window decoder.  The window must keep at least 64 latent
+    // frames of causal context; choose the smallest graph that covers
+    // max(first_chunk, chunk) + 64.
     cutetts::AxModel dec_win;
-    int win_len = 128;
-    if (dec_win.load(mpath("vae_dec_l80"))) win_len = 80;
+    const int need_new = std::max(first_chunk, stream_first ? 16 : chunk);
+    int win_len = 0;
+    if (need_new <= 16) {
+        if (dec_win.load(mpath("vae_dec_l80"))) win_len = 80;
+    } else if (need_new <= 64) {
+        if (M.dec128.load(mpath("vae_dec_l128"))) win_len = 128;
+    } else if (need_new <= 192) {
+        if (M.dec256.load(mpath("vae_dec_l256"))) win_len = 256;
+    }
+    if (win_len == 0) {
+        std::fprintf(stderr, "no exact VAE window supports chunk=%d first_chunk=%d\n",
+                     chunk, first_chunk);
+        return 3;
+    }
+    // Keep the first packet cheap: a 4-latent first packet fits in l80 even
+    // when later packets use the l128/l256 windows.
+    if (win_len > 80 && first_chunk <= 16)
+        dec_win.load(mpath("vae_dec_l80"));
     std::vector<std::vector<int>> state_shapes;
     if (has_stream_dec) {
         FILE* jf = std::fopen((assets_dir + "/vae_stream.json").c_str(), "rb");
@@ -202,6 +223,8 @@ int main(int argc, char** argv) {
         cutetts::AxModel* warm[] = {&M.vae_enc, &M.spk_body, &M.loc, &M.prefill, &M.dec, &M.dit};
         for (auto* m : warm) m->warmup();
         if (win_len == 80) dec_win.warmup();
+        else if (win_len == 128) M.dec128.warmup();
+        else if (win_len == 256) M.dec256.warmup();
         if (has_stream_dec) dec_stream.warmup();
     }
 
@@ -448,13 +471,14 @@ int main(int argc, char** argv) {
     std::vector<float> streamed;             // 本段非流式 PCM
 
     auto decode_window = [&](int start, int end, std::vector<float>& out) {
-        const int L = win_len;
+        int L = win_len;
+        if (L > 80 && start == 0 && end <= 16 && dec_win.loaded()) L = 80;
         const int w0 = std::max(0, end - L);
         std::vector<float> win((size_t)LATENT * L, 0.f);
         for (int i = w0; i < end; ++i)
             for (int c = 0; c < LATENT; ++c)
                 win[(size_t)c * L + (i - w0)] = lat_all[(size_t)i * LATENT + c];
-        cutetts::AxModel& dm = (L == 80) ? dec_win : M.dec128;
+        cutetts::AxModel& dm = (L == 80) ? dec_win : (L == 128 ? M.dec128 : M.dec256);
         if (!dm.set("latent", win) || !dm.run()) return false;
         std::vector<float> wav = dm.get("wav", (size_t)L * HOP);
         if (wav.empty()) return false;
@@ -581,7 +605,7 @@ int main(int argc, char** argv) {
         if (stream && !has_stream_dec) {
             const int total = (int)(lat_all.size() / LATENT);
             const int need = (emitted_ == 0) ? first_chunk : chunk;
-            if (total - emitted_ >= need)
+            if ((!stream_first || emitted_ == 0) && total - emitted_ >= need)
                 if (!emit(total)) return 14;
         }
         if (pos >= KV - 1) break;
@@ -589,8 +613,37 @@ int main(int argc, char** argv) {
     t5 = now();
     const int total_lat = (int)(lat_all.size() / LATENT);
     if (stream) {
-        if (!has_stream_dec && emitted_ < total_lat)
-            if (!emit(total_lat)) return 14;
+        if (!has_stream_dec && emitted_ < total_lat) {
+            if (stream_first) {
+                if (total_lat > 256) {
+                    std::fprintf(stderr, "audio too long (%d latents > 256)\n", total_lat);
+                    return 13;
+                }
+                const int bucket = total_lat <= win_len ? win_len : (total_lat <= 128 ? 128 : 256);
+                std::vector<float> vae_lat((size_t)LATENT * bucket, 0.f);
+                for (int i = 0; i < total_lat; ++i)
+                    for (int c = 0; c < LATENT; ++c)
+                        vae_lat[(size_t)c * bucket + i] = lat_all[(size_t)i * LATENT + c];
+                if (bucket == 128 && !M.dec128.loaded() && !M.dec128.load(mpath("vae_dec_l128")))
+                    return 14;
+                if (bucket == 256 && !M.dec256.loaded() && !M.dec256.load(mpath("vae_dec_l256")))
+                    return 14;
+                cutetts::AxModel& dec = (bucket == win_len) ? dec_win
+                                       : (bucket == 128 ? M.dec128 : M.dec256);
+                if (!dec.set("latent", vae_lat) || !dec.run()) return 14;
+                std::vector<float> wav_seg = dec.get("wav", (size_t)bucket * HOP);
+                if (wav_seg.empty()) return 14;
+                wav_seg.resize((size_t)total_lat * HOP);
+                const size_t skip = (size_t)emitted_ * HOP;
+                if (skip < wav_seg.size()) {
+                    if (!writer.write(wav_seg.data() + skip, wav_seg.size() - skip)) return 15;
+                }
+                emitted_ = total_lat;
+                ++chunks;
+            } else if (!emit(total_lat)) {
+                return 14;
+            }
+        }
     } else if (total_lat > 0) {
         if (total_lat > 256) {
             std::fprintf(stderr, "audio too long (%d latents > 256)\n", total_lat);
